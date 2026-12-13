@@ -33,6 +33,22 @@ _MAX_INGRESS_ATTEMPTS = 5
 _POLL_BACKOFF_MAX = 60.0
 
 
+def _parse_sent_result(resp) -> tuple[int | None, int | None]:
+	"""`(message_id, date)` del cuerpo de `sendMessage`; `(None, None)` si no se puede leer.
+
+	El `date` es la marca de Telegram (epoch s, UTC): la única prueba de **cuándo**
+	entró el mensaje en su nube. Un 200 con cuerpo ilegible no invalida el envío —
+	solo deja el recibo a medias, que es más honesto que inventarlo.
+	"""
+	try:
+		result = resp.json().get("result") or {}
+		msg_id = result.get("message_id")
+		sent_at = result.get("date")
+	except Exception:
+		return (None, None)
+	return (int(msg_id) if msg_id is not None else None, int(sent_at) if sent_at is not None else None)
+
+
 class TelegramHub(NetworkPlugin):
 	def __init__(self, identity_manager: IdentityManager, bot_token: str | None = None, allowed_user_id: str | None = None):
 		super().__init__("telegram", identity_manager)
@@ -95,18 +111,26 @@ class TelegramHub(NetworkPlugin):
 		for chunk in chunks:
 			url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
 			try:
-				requests.post(url, json={"chat_id": chat_id, "text": chunk}, timeout=SEND_TIMEOUT)
+				resp = requests.post(url, json={"chat_id": chat_id, "text": chunk}, timeout=SEND_TIMEOUT)
 			except Exception as e:
 				logger.error(f"Failed to send message to Telegram: {e}")
+				continue
+			if resp.status_code != 200:
+				# Antes se ignoraba la respuesta: un rechazo del API (chat no
+				# encontrado, bot bloqueado…) desaparecía sin una línea de log.
+				logger.error(f"Telegram API error {resp.status_code} for chat {chat_id}: {resp.text[:200]}")
 
 	async def send_event(self, event: NetworkEvent) -> bool:
 		text = event.payload.decode("utf-8")
+		self.last_receipt = None
 		if not text:
 			return True
 		chunks = self._split_message(text)
 		key = hashlib.sha256(f"{event.recipient_id}\0{text}".encode()).hexdigest()
 		sent = self._chunk_progress.get(key, 0)
 		url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
+		message_ids: list[int] = []
+		stamp: int | None = None
 		for idx in range(sent, len(chunks)):
 			try:
 				resp = requests.post(url, json={"chat_id": event.recipient_id, "text": chunks[idx]}, timeout=SEND_TIMEOUT)
@@ -121,8 +145,17 @@ class TelegramHub(NetworkPlugin):
 				logger.error(f"Telegram API error: {resp.text}")
 				self._remember_progress(key, idx)
 				return False
+			msg_id, msg_date = _parse_sent_result(resp)
+			if msg_id is not None:
+				message_ids.append(msg_id)
+			if msg_date is not None:
+				stamp = msg_date
 			await asyncio.sleep(0.2)
 		self._chunk_progress.pop(key, None)
+		# El recibo lo consume el manager para saber QUÉ mensaje aceptó Telegram y
+		# CUÁNDO (su `date`, no nuestro reloj): es lo que distingue «lo enviámos a
+		# tiempo» de «llegó tarde» sin adivinar.
+		self.last_receipt = {"provider": "telegram", "message_ids": message_ids, "date": stamp}
 		return True
 
 	def _remember_progress(self, key: str, delivered: int) -> None:

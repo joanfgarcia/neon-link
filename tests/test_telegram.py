@@ -184,3 +184,57 @@ def test_health_check_never_raises(mock_identity_manager):
 	hub = TelegramHub(mock_identity_manager, bot_token="T", allowed_user_id="123")
 	with patch("neon_link.plugins.telegram.get_connection", side_effect=RuntimeError("database is locked")):
 		assert hub.check_red_pill_health() is True
+
+
+@pytest.mark.asyncio
+@patch("neon_link.plugins.telegram.requests")
+async def test_send_event_records_receipt(mock_req, mock_identity_manager):
+	"""El plugin deja id y fecha del proveedor en `last_receipt`; el manager los
+	persiste. Sin esto, `SENT` sólo significaba «respondió 200»."""
+	from neon_link.models.network import NetworkEvent
+
+	hub = TelegramHub(mock_identity_manager, bot_token="TEST_TOKEN", allowed_user_id="123")
+	resp = MagicMock()
+	resp.status_code = 200
+	resp.json.return_value = {"ok": True, "result": {"message_id": 4242, "date": 1797182382}}
+	mock_req.post.return_value = resp
+
+	event = NetworkEvent(type="application", recipient_id="123", payload=b"Hello")
+
+	assert await hub.send_event(event) is True
+	assert hub.last_receipt == {"provider": "telegram", "message_ids": [4242], "date": 1797182382}
+
+
+@pytest.mark.asyncio
+@patch("neon_link.plugins.telegram.requests")
+async def test_send_event_without_json_body_still_sends(mock_req, mock_identity_manager):
+	"""200 con cuerpo ilegible: el envío vale, el recibo se queda a medias (honesto)."""
+	from neon_link.models.network import NetworkEvent
+
+	hub = TelegramHub(mock_identity_manager, bot_token="TEST_TOKEN", allowed_user_id="123")
+	resp = MagicMock()
+	resp.status_code = 200
+	resp.json.side_effect = ValueError("not json")
+	mock_req.post.return_value = resp
+
+	event = NetworkEvent(type="application", recipient_id="123", payload=b"Hello")
+
+	assert await hub.send_event(event) is True
+	assert hub.last_receipt == {"provider": "telegram", "message_ids": [], "date": None}
+
+
+@patch("neon_link.plugins.telegram.requests")
+def test_send_message_logs_api_rejection(mock_req, mock_identity_manager, caplog):
+	"""Un rechazo del API en los ACK (send_message) ya no se traga en silencio."""
+	import logging
+
+	hub = TelegramHub(mock_identity_manager, bot_token="TEST_TOKEN", allowed_user_id="123")
+	resp = MagicMock()
+	resp.status_code = 403
+	resp.text = "Forbidden: bot was blocked by the user"
+	mock_req.post.return_value = resp
+
+	with caplog.at_level(logging.ERROR, logger="neon_link.plugins.telegram"):
+		hub.send_message("123", "Hello")
+
+	assert any("403" in r.message for r in caplog.records)
