@@ -287,11 +287,12 @@ def _receipt_fields(receipt: dict | None) -> tuple[str, str | None]:
 	aceptó el mensaje; si no, la nuestra, que sólo testifica que la llamada volvió 200.
 	"""
 	now = datetime.now(UTC)
-	stamp = (receipt or {}).get("date")
+	data = receipt or {}
+	stamp = data.get("date")
 	sent_at = datetime.fromtimestamp(float(stamp), UTC) if isinstance(stamp, (int, float)) else now
-	ids = list((receipt or {}).get("message_ids") or [])
-	if not ids and (receipt or {}).get("message_id") is not None:
-		ids = [receipt["message_id"]]
+	ids = list(data.get("message_ids") or [])
+	if not ids and data.get("message_id") is not None:
+		ids = [data["message_id"]]
 	provider_id = ",".join(str(i) for i in ids) or None
 	return (sent_at.strftime("%Y-%m-%d %H:%M:%S"), provider_id)
 
