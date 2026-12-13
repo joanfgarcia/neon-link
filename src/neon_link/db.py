@@ -129,6 +129,8 @@ def init_db():
 			retries INTEGER DEFAULT 0,
 			next_attempt_at REAL,           -- egress backoff (epoch s); NULL = due now
 			deliver_after REAL,             -- entrega diferida (epoch s); NULL = ya
+			sent_at TIMESTAMP,              -- cuando el proveedor aceptó (UTC); NULL = no confirmado
+			provider_message_id TEXT,       -- id que devolvió el proveedor (chunks: separados por coma)
 			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 		)
 	""")
@@ -146,6 +148,8 @@ def init_db():
 	_add_column(cursor, "ALTER TABLE outbox ADD COLUMN retries INTEGER DEFAULT 0")
 	_add_column(cursor, "ALTER TABLE outbox ADD COLUMN next_attempt_at REAL")  # egress backoff (epoch s)
 	_add_column(cursor, "ALTER TABLE outbox ADD COLUMN deliver_after REAL")  # entrega diferida (epoch s)
+	_add_column(cursor, "ALTER TABLE outbox ADD COLUMN sent_at TIMESTAMP")  # acuse del proveedor
+	_add_column(cursor, "ALTER TABLE outbox ADD COLUMN provider_message_id TEXT")  # id del proveedor
 
 	# DEAD LETTERS: undeliverable or aged-out messages (`neon-link redrive` requeues outbox ones)
 	cursor.execute("""

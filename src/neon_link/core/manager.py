@@ -5,6 +5,7 @@ import os
 import sqlite3
 import threading
 import time
+from datetime import UTC, datetime
 
 from neon_link.core.crypto import IdentityManager
 from neon_link.core.middleware import CryptoPipeline
@@ -164,22 +165,32 @@ class PluginManager:
 		recipient_id = self._resolve_session(session_id)
 
 		# Pass through CryptoPipeline
+		plugin.last_receipt = None  # un recibo viejo no puede atribuirse a esta fila
 		success = loop.run_until_complete(self.pipeline.process_egress(plugin, recipient_id, text))
 
 		if success:
-			self._mark_sent(cursor, row)
-			logger.info(f"[Manager] Processed Egress for msg {row['id']} via {channel}")
+			self._mark_sent(cursor, row, getattr(plugin, "last_receipt", None))
 			return
 		self._schedule_retry(cursor, row, "send failed")
 
-	def _mark_sent(self, cursor, row) -> None:
+	def _mark_sent(self, cursor, row, receipt: dict | None = None) -> None:
 		"""Record a delivered message as SENT. A locked DB must not turn a delivery
 		into a retry (that re-sends it): the write is retried, and if it still fails
-		the id is remembered so the next poll only records it."""
+		the id is remembered so the next poll only records it.
+
+		Con `receipt` (lo que devolvió el proveedor) se guarda además QUÉ id aceptó y
+		SU marca de tiempo: sin eso, `SENT` sólo significaba «respondió 200» y una
+		llegada tardía no se podía diagnosticar (ni descartar) desde este lado.
+		"""
+		sent_at, provider_id = _receipt_fields(receipt)
 		for attempt in range(_SENT_RECORD_TRIES):
 			try:
-				cursor.execute("UPDATE outbox SET status = 'SENT' WHERE id = ?", (row["id"],))
+				cursor.execute(
+					"UPDATE outbox SET status = 'SENT', sent_at = ?, provider_message_id = ? WHERE id = ?",
+					(sent_at, provider_id, row["id"]),
+				)
 				self._delivered_unrecorded.discard(row["id"])
+				logger.info(_delivery_line(row, receipt))
 				return
 			except sqlite3.OperationalError as e:
 				if attempt == _SENT_RECORD_TRIES - 1:
@@ -255,6 +266,66 @@ def _row_age_s(row) -> float:
 	return float(age) if age is not None else 0.0
 
 
+def _row_created_epoch(row) -> float | None:
+	"""`created_at` de la fila como epoch UTC (SQLite lo guarda sin zona: es UTC)."""
+	try:
+		raw = row["created_at"]
+	except (IndexError, KeyError):
+		return None
+	if not raw:
+		return None
+	try:
+		return datetime.strptime(str(raw)[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC).timestamp()
+	except ValueError:
+		return None
+
+
+def _receipt_fields(receipt: dict | None) -> tuple[str, str | None]:
+	"""`(sent_at, provider_message_id)` para el UPDATE del outbox.
+
+	`sent_at` es la marca del PROVEEDOR cuando la hay — es la única prueba de cuándo
+	aceptó el mensaje; si no, la nuestra, que sólo testifica que la llamada volvió 200.
+	"""
+	now = datetime.now(UTC)
+	data = receipt or {}
+	stamp = data.get("date")
+	sent_at = datetime.fromtimestamp(float(stamp), UTC) if isinstance(stamp, (int, float)) else now
+	ids = list(data.get("message_ids") or [])
+	if not ids and data.get("message_id") is not None:
+		ids = [data["message_id"]]
+	provider_id = ",".join(str(i) for i in ids) or None
+	return (sent_at.strftime("%Y-%m-%d %H:%M:%S"), provider_id)
+
+
+def _delivery_line(row, receipt: dict | None) -> str:
+	"""Línea de log del envío: qué id aceptó el proveedor y su desfase contra `created_at`.
+
+	Un desfase > 60 s se loguea como WARNING porque significa que el retraso ocurrió
+	**antes** del cliente: el mensaje entró tarde en la nube del proveedor, no se
+	quedó dormido en el dispositivo del operador.
+	"""
+	line = f"[Manager] Processed Egress for msg {row['id']} via {row['channel']}"
+	if not receipt:
+		return line
+	parts: list[str] = []
+	ids = list(receipt.get("message_ids") or [])
+	if ids:
+		parts.append("id=" + ",".join(str(i) for i in ids))
+	stamp = receipt.get("date")
+	if isinstance(stamp, (int, float)):
+		parts.append(datetime.fromtimestamp(float(stamp), UTC).isoformat(timespec="seconds"))
+		created = _row_created_epoch(row)
+		if created is not None:
+			delta = float(stamp) - created
+			parts.append(f"Δt {delta:+.0f}s vs created_at")
+			if delta > 60:
+				logger.warning(
+					f"[Manager] Msg {row['id']} accepted by the provider {delta:.0f}s after it was queued; "
+					"the delay is upstream of the client, not the device"
+				)
+	return line + (" → " + " · ".join(parts) if parts else "")
+
+
 def redrive_outbox_dead_letters(conn, ids: list[int] | None = None) -> tuple[int, list[int]]:
 	"""Requeue dead-lettered OUTBOX messages: all (`ids=None`) or the given dead_letter ids.
 
@@ -274,7 +345,7 @@ def redrive_outbox_dead_letters(conn, ids: list[int] | None = None) -> tuple[int
 	requeued = 0
 	for letter_id, outbox_id, channel, channel_user_id, payload in letters:
 		cur = conn.execute(
-			"UPDATE outbox SET status = 'PENDING', retries = 0, next_attempt_at = NULL, deliver_after = NULL, created_at = CURRENT_TIMESTAMP "
+			"UPDATE outbox SET status = 'PENDING', retries = 0, next_attempt_at = NULL, deliver_after = NULL, sent_at = NULL, provider_message_id = NULL, created_at = CURRENT_TIMESTAMP "
 			"WHERE id = ? AND status = 'FAILED'",
 			(outbox_id,),
 		)

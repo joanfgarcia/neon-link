@@ -1,4 +1,5 @@
 import time
+from datetime import UTC
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -69,7 +70,8 @@ def test_poll_outbox_loop(mock_get_conn, manager_setup):
 		manager_setup._poll_outbox_loop()
 
 	manager_setup.pipeline.process_egress.assert_called_once_with(plugin, "user123", "Hello")
-	mock_cursor.execute.assert_any_call("UPDATE outbox SET status = 'SENT' WHERE id = ?", (1,))
+	sent = [c for c in mock_cursor.execute.call_args_list if "SET status = 'SENT'" in str(c.args[0])]
+	assert sent and sent[0].args[1][-1] == 1
 
 
 def test_network_plugin_base():
@@ -158,7 +160,8 @@ def _real_conn(tmp_path):
 		CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT,
 			channel TEXT, channel_user_id TEXT, payload TEXT,
 			status TEXT DEFAULT 'PENDING', retries INTEGER DEFAULT 0, next_attempt_at REAL,
-			deliver_after REAL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+			deliver_after REAL, sent_at TIMESTAMP, provider_message_id TEXT,
+			created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 		CREATE TABLE dead_letters (id INTEGER PRIMARY KEY AUTOINCREMENT, original_table TEXT,
 			original_id INTEGER, channel TEXT, channel_user_id TEXT, payload TEXT, error_reason TEXT);
 		"""
@@ -403,7 +406,8 @@ def test_delivered_message_is_not_resent_when_db_is_locked(manager_setup):
 	finally:
 		loop.close()
 	assert manager_setup.pipeline.process_egress.await_count == 1
-	cursor.execute.assert_called_with("UPDATE outbox SET status = 'SENT' WHERE id = ?", (7,))
+	last = cursor.execute.call_args
+	assert "SET status = 'SENT'" in last.args[0] and last.args[1][-1] == 7
 	assert 7 not in manager_setup._delivered_unrecorded
 
 
@@ -423,3 +427,76 @@ def test_redrive_reinserts_purged_outbox_rows_and_reports_missing(tmp_path):
 	assert c.execute("SELECT channel, status, payload FROM outbox").fetchall() == [("telegram", "PENDING", '{"text":"hola"}')]
 	assert c.execute("SELECT COUNT(*) FROM dead_letters").fetchone()[0] == 0
 	c.close()
+
+
+def test_receipt_fields_prefers_provider_stamp():
+	"""La marca del proveedor manda; sin recibo se registra la nuestra y ningún id."""
+	from datetime import datetime
+
+	from neon_link.core.manager import _receipt_fields
+
+	stamp = int(datetime(2026, 12, 13, 17, 19, 42, tzinfo=UTC).timestamp())
+	sent_at, provider_id = _receipt_fields({"provider": "telegram", "message_ids": [4242], "date": stamp})
+	assert sent_at == "2026-12-13 17:19:42"
+	assert provider_id == "4242"
+
+	# Sin recibo: la hora es la nuestra y NO se inventa un id.
+	own_at, own_id = _receipt_fields(None)
+	assert own_id is None and len(own_at) == 19
+
+	# Multi-chunk: todos los ids, en orden.
+	_, chunk_ids = _receipt_fields({"message_ids": [11, 12]})
+	assert chunk_ids == "11,12"
+
+
+def test_late_provider_stamp_is_flagged(caplog):
+	"""Si el proveedor sella el mensaje mucho después de encolarse, el log lo dice:
+	el retraso es de arriba, no del dispositivo del operador."""
+	import logging
+	from datetime import datetime
+
+	from neon_link.core.manager import _delivery_line
+
+	created = datetime(2026, 12, 13, 12, 15, 29, tzinfo=UTC).timestamp()
+	row = {"id": 9, "channel": "telegram", "created_at": "2026-12-13 12:15:29", "age_s": 0, "retries": 0}
+	receipt = {"provider": "telegram", "message_ids": [1], "date": int(created + 3600)}
+
+	with caplog.at_level(logging.WARNING, logger="neon_link.core.manager"):
+		line = _delivery_line(row, receipt)
+
+	assert "Δt +3600s" in line
+	assert any("upstream of the client" in r.message for r in caplog.records)
+
+
+@patch("neon_link.core.manager.get_connection")
+def test_sent_row_records_provider_receipt(mock_get_conn, manager_setup, tmp_path):
+	"""SENT guarda QUÉ id aceptó el proveedor y SU marca, no sólo «hubo 200»."""
+	from datetime import datetime
+
+	conn = _real_conn(tmp_path)
+	conn.execute(
+		"INSERT INTO outbox (channel, channel_user_id, payload, created_at) VALUES ('telegram','u',?, '2026-12-13 17:19:41')",
+		('{"text":"hola"}',),
+	)
+	conn.commit()
+	plugin = _telegram(manager_setup)
+	stamp = int(datetime(2026, 12, 13, 17, 19, 42, tzinfo=UTC).timestamp())
+
+	async def _egress(_plugin, _recipient, _text):
+		# Lo que hace TelegramHub al terminar: dejar su recibo en el plugin.
+		plugin.last_receipt = {"provider": "telegram", "message_ids": [4242], "date": stamp}
+		return True
+
+	manager_setup.pipeline.process_egress = AsyncMock(side_effect=_egress)
+
+	_run_once(manager_setup, conn, mock_get_conn)
+
+	import sqlite3
+
+	check = sqlite3.connect(str(tmp_path / "events.db"))
+	check.row_factory = sqlite3.Row
+	row = check.execute("SELECT status, sent_at, provider_message_id FROM outbox WHERE id=1").fetchone()
+	check.close()
+	assert row["status"] == "SENT"
+	assert row["provider_message_id"] == "4242"
+	assert row["sent_at"] == "2026-12-13 17:19:42"

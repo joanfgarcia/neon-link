@@ -69,3 +69,17 @@ def test_telegram_sessions_migrates_existing_db(tmp_path):
 		assert "model" in cols
 		assert "backend" in cols
 		conn.close()
+
+
+def test_outbox_has_receipt_columns(tmp_path):
+	"""El acuse del proveedor vive en el outbox: `sent_at` y `provider_message_id`
+	(aditivas, así que una instalación existente las recibe por migración)."""
+	db_path = tmp_path / "test_events.db"
+
+	with patch("neon_link.db.get_db_path", return_value=db_path):
+		init_db()
+		conn = get_connection()
+		cols = {row[1] for row in conn.execute("PRAGMA table_info(outbox)")}
+		conn.close()
+
+	assert {"sent_at", "provider_message_id"} <= cols

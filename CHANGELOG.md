@@ -2,6 +2,31 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.8.1] - 2026-12-13
+
+### Added
+- **Acuse de entrega en el `outbox`**: `sent_at` y `provider_message_id`. Un plugin
+  puede dejar el recibo del proveedor en `last_receipt`
+  (`{"provider", "message_ids", "date"}`) y el manager lo persiste al marcar
+  `SENT`. Telegram lo rellena con `message_id` y `date` de su respuesta (el
+  `date` es la marca de Telegram, no nuestro reloj).
+- La línea `Processed Egress` incluye ahora el id del proveedor y el desfase
+  contra `created_at`: `Δt +0s` prueba que el mensaje entró a tiempo; un desfase
+  > 60 s se loguea como WARNING (`the delay is upstream of the client`).
+
+### Fixed
+- **`send_message` ya no se traga los rechazos del API**: un `403`/`400` en los
+  ACK (`/help`, `/switch`, «Córtex Offline»…) se ignoraba sin una línea de log;
+  ahora se registra con el código y el cuerpo.
+- **Diagnóstico de llegadas tardías**: antes `SENT` sólo significaba «respondió
+  200» y el cuerpo de la respuesta se descartaba, así que un mensaje que aparecía
+  horas después no se podía atribuir ni al transporte ni al dispositivo.
+
+### Notes
+- Las columnas son **aditivas** (`ALTER TABLE`), así que una instalación
+  existente las recibe al arrancar; el `redrive` de dead letters las limpia al
+  reencolar.
+
 ## [0.8.0] - 2026-11-02
 
 ### Added

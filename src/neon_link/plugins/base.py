@@ -22,6 +22,13 @@ class NetworkPlugin(ABC):
 		self.name = name
 		self.identity_manager = identity_manager
 		self._on_event_callback: Callable[[str, str, NetworkEvent], Awaitable[None]] | None = None
+		# Recibo del último `send_event` exitoso, si el proveedor puede darlo:
+		# `{"provider": …, "message_ids": [int], "date": epoch}`. El manager lo
+		# persiste en el outbox (`sent_at`, `provider_message_id`) para poder
+		# distinguir «lo enviamos» de «llegó», que es justo lo que no se podía
+		# demostrar cuando un mensaje aparecía horas tarde. Un plugin que no
+		# sepa darlo lo deja en `None` y el manager registra solo su propia marca.
+		self.last_receipt: dict | None = None
 
 	def register_callback(self, callback: Callable[[str, str, NetworkEvent], Awaitable[None]]):
 		"""Registra el callback que el Pipeline inyectará. Se llama con (channel_name, sender_id, event)."""
@@ -39,7 +46,12 @@ class NetworkPlugin(ABC):
 
 	@abstractmethod
 	async def send_event(self, event: NetworkEvent) -> bool:
-		"""Enruta el evento binario hacia la red externa (sin saber qué hay dentro)."""
+		"""Enruta el evento binario hacia la red externa (sin saber qué hay dentro).
+
+		Si el proveedor devuelve un recibo, se deja en `self.last_receipt`
+		(ver `__init__`); devolver `True` sin recibo es legal y queda registrado
+		como «aceptado, sin acuse».
+		"""
 		pass
 
 	@abstractmethod
